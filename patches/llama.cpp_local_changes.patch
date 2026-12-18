@@ -1,0 +1,393 @@
+diff --git a/conversion/base.py b/conversion/base.py
+index 08fd3747c..edbf90341 100644
+--- a/conversion/base.py
++++ b/conversion/base.py
+@@ -1618,6 +1618,10 @@ class TextModel(ModelBase):
+         if chkhsh == "2085e1638f6c377a0aa4ead21b27bb4cb941bf800df86ed391011769c1758dfb":
+             # ref: https://huggingface.co/LGAI-EXAONE/EXAONE-4.0-32B
+             res = "exaone4"
++        if chkhsh == "2ae277ad2aa9ee6132c39e23b54119011b2053449a675d9e2cdf6b66dc09f6f6":
++            # ref: ixi_GEN 1.2B vocab-trim (EXAONE4 arch, tokenizer adds individual-digit
++            #      pre-split: Digits(individual)+ByteLevel == LLAMA_VOCAB_PRE_TYPE_EXAONE, not GPT2)
++            res = "exaone"
+         if chkhsh == "a1e163ecab2e718a4c829d1148b6e86824ec36163bb71941c3dca9cd5ac25756":
+             # ref: https://huggingface.co/JetBrains/Mellum-4b-base
+             res = "mellum"
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index eb8341c9a..5f9ec702f 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3015,6 +3015,18 @@ static int ggml_cpu_try_fuse_ops(
+     return 0;
+ }
+ 
++// [LAYERPROF] per-op CPU timing. env GGML_LAYER_PROFILE=timing|1 일 때만 동작(assignment/0 은 off).
++// thread 0 만 barrier 전후로 재어 왜곡 최소화. 그래프 실행 카운터 g 로 prefill/decode 구분(파서에서 분류).
++static int ggml_lp_enabled(void) {
++    static int v = -1;
++    if (v < 0) {
++        const char * e = getenv("GGML_LAYER_PROFILE");
++        v = (e && e[0] && strcmp(e, "0") != 0 && strcmp(e, "assignment") != 0) ? 1 : 0;
++    }
++    return v;
++}
++static int ggml_lp_gcall = 0;
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3043,6 +3055,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    const int lp_on = ggml_lp_enabled();
++    if (lp_on && state->ith == 0) { ggml_lp_gcall++; }
++    const int lp_g = ggml_lp_gcall;
++
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3055,6 +3071,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             continue;
+         }
+ 
++        const int64_t lp_t0 = (lp_on && state->ith == 0) ? ggml_time_us() : 0;
++
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+@@ -3073,6 +3091,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+         if (node_n + 1 < cgraph->n_nodes) {
+             ggml_barrier(state->threadpool);
+         }
++
++        // [LAYERPROF] thread 0: barrier 이후 = 이 노드(융합 포함) 완료. dst 이름으로 op_compare 에 join.
++        if (lp_on && state->ith == 0) {
++            fprintf(stderr, "[LAYERPROF] g=%d op=%s dst=\"%s\" us=%lld nf=%d\n",
++                    lp_g, ggml_op_name(node->op), node->name,
++                    (long long)(ggml_time_us() - lp_t0), n_fused);
++        }
+     }
+ 
+ #ifdef GGML_USE_OPENMP
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 9928dfcf7..31ebb7713 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2516,11 +2516,316 @@ ggml_status llama_context::graph_compute(
+         }
+     }
+ 
++    // ---- [BACKFLOW] backend-flow trace -----------------------------------------------
++    // Env vars: DUMP_DECODE_BACKEND_FLOW=1  DUMP_PREFILL_BACKEND_FLOW=1
++    //           DUMP_BACKEND_COPY=1          DUMP_GET_ROWS_TRACE=1
++    // Output:   experiments/backend_flow/
++    // NOTE: graph/schedule dump fires once per variant (prefill/decode).
++    //       decode_timing.csv appends every decode step.
++    // NOTE: per-op timing (GET_ROWS time, copy time) requires HTP profiling tools;
++    //       only total graph_compute_us is measured here.
++    {
++        static int bf_decode  = -1;
++        static int bf_prefill = -1;
++        static int bf_copy    = -1;
++        static int bf_getrows = -1;
++        if (bf_decode < 0) {
++            auto genv = [](const char * k){ const char * v = getenv(k); return (v && atoi(v)>0)?1:0; };
++            bf_decode  = genv("DUMP_DECODE_BACKEND_FLOW");
++            bf_prefill = genv("DUMP_PREFILL_BACKEND_FLOW");
++            bf_copy    = genv("DUMP_BACKEND_COPY");
++            bf_getrows = genv("DUMP_GET_ROWS_TRACE");
++        }
++
++        if (bf_decode || bf_prefill || bf_copy || bf_getrows) {
++            const bool is_prefill = batched;
++            const bool is_decode  = !batched;
++
++            static bool prefill_dumped = false;
++            static bool decode_dumped  = false;
++            const bool do_dump = (is_prefill && bf_prefill && !prefill_dumped) ||
++                                 (is_decode  && bf_decode  && !decode_dumped);
++
++            if (do_dump) {
++                if (is_prefill) prefill_dumped = true;
++                else            decode_dumped  = true;
++
++                const char * out_dir = "experiments/backend_flow";
++                mkdir(out_dir, 0755);
++                const char * variant = is_prefill ? "prefill" : "decode";
++                const int n_nodes    = ggml_graph_n_nodes(gf);
++
++                // ---- helpers ----
++                auto bknd_name = [&](struct ggml_tensor * t) -> const char * {
++                    if (!t) return "null";
++                    ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), t);
++                    if (be) return ggml_backend_name(be);
++                    if (t->buffer) return ggml_backend_buffer_name(t->buffer);
++                    return "?";
++                };
++                auto buft_name = [](struct ggml_tensor * t) -> const char * {
++                    if (!t) return "null";
++                    if (t->buffer) return ggml_backend_buffer_name(t->buffer);
++                    return "none";
++                };
++                auto shape_s = [](struct ggml_tensor * t, char * b, int sz) {
++                    if (!t) { snprintf(b,sz,"null"); return; }
++                    snprintf(b,sz,"[%lld,%lld,%lld,%lld]",
++                        (long long)t->ne[0],(long long)t->ne[1],
++                        (long long)t->ne[2],(long long)t->ne[3]);
++                };
++
++                // ---- {variant}_graph_nodes.txt ----
++                {
++                    char path[512];
++                    snprintf(path,sizeof(path),"%s/%s_graph_nodes.txt",out_dir,variant);
++                    FILE * fp = fopen(path,"w");
++                    if (fp) {
++                        fprintf(fp,"# BACKFLOW graph_nodes  variant=%s  n_nodes=%d\n",variant,n_nodes);
++                        fprintf(fp,"# Columns: idx name op type shape backend buft src0_name src0_op src0_type src0_shape src0_be src0_buft src1_name src1_op src1_type src1_shape src1_be src1_buft flag\n\n");
++                        for (int i=0;i<n_nodes;i++) {
++                            struct ggml_tensor * nd = ggml_graph_node(gf,i);
++                            if (!nd) continue;
++                            char ns[64],s0s[64],s1s[64];
++                            shape_s(nd,ns,sizeof(ns));
++                            shape_s(nd->src[0],s0s,sizeof(s0s));
++                            shape_s(nd->src[1],s1s,sizeof(s1s));
++                            const char * nd_be  = bknd_name(nd);
++                            const char * s0_be  = nd->src[0] ? bknd_name(nd->src[0]) : "-";
++                            const char * s1_be  = nd->src[1] ? bknd_name(nd->src[1]) : "-";
++                            const bool is_gr = (nd->op == GGML_OP_GET_ROWS);
++                            const bool is_cp = (nd->op == GGML_OP_CPY || nd->op == GGML_OP_CONT);
++                            const bool s0_boundary = nd->src[0] && strcmp(nd_be,s0_be)!=0 && strcmp(s0_be,"?")!=0 && strcmp(nd_be,"?")!=0;
++                            const char * flag = is_gr ? "***GET_ROWS***"
++                                              : is_cp ? "---CPY/CONT---"
++                                              : s0_boundary ? "<<BOUNDARY>>" : "";
++                            fprintf(fp,"[%4d] %-36s op=%-14s type=%-8s shape=%-24s be=%-12s buft=%-18s %s\n",
++                                    i, nd->name[0]?nd->name:"(unnamed)", ggml_op_name(nd->op),
++                                    ggml_type_name(nd->type), ns, nd_be, buft_name(nd), flag);
++                            fprintf(fp,"       src0=%-36s op=%-14s type=%-8s shape=%-24s be=%-12s buft=%s\n",
++                                    nd->src[0]?(nd->src[0]->name[0]?nd->src[0]->name:"(unnamed)"):"-",
++                                    nd->src[0]?ggml_op_name(nd->src[0]->op):"-",
++                                    nd->src[0]?ggml_type_name(nd->src[0]->type):"-",
++                                    s0s, s0_be, nd->src[0]?buft_name(nd->src[0]):"-");
++                            if (nd->src[1]) {
++                                fprintf(fp,"       src1=%-36s op=%-14s type=%-8s shape=%-24s be=%-12s buft=%s\n",
++                                        nd->src[1]->name[0]?nd->src[1]->name:"(unnamed)",
++                                        ggml_op_name(nd->src[1]->op), ggml_type_name(nd->src[1]->type),
++                                        s1s, s1_be, buft_name(nd->src[1]));
++                            }
++                            fprintf(fp,"\n");
++                        }
++                        fclose(fp);
++                        LLAMA_LOG_INFO("[BACKFLOW] %s_graph_nodes.txt  n_nodes=%d\n", variant, n_nodes);
++                    }
++                }
++
++                // ---- {variant}_schedule.txt  (one line per node) ----
++                {
++                    char path[512];
++                    snprintf(path,sizeof(path),"%s/%s_schedule.txt",out_dir,variant);
++                    FILE * fp = fopen(path,"w");
++                    if (fp) {
++                        fprintf(fp,"# BACKFLOW schedule  variant=%s  n_nodes=%d  n_splits=%d  n_copies=%d\n",
++                                variant, n_nodes,
++                                ggml_backend_sched_get_n_splits(sched.get()),
++                                ggml_backend_sched_get_n_copies(sched.get()));
++                        fprintf(fp,"%-5s  %-36s  %-14s  %-12s  %-18s  %-18s  %-18s\n",
++                                "idx","name","op","backend","dst_buft","src0_buft","src1_buft");
++                        for (int i=0;i<n_nodes;i++) {
++                            struct ggml_tensor * nd = ggml_graph_node(gf,i);
++                            if (!nd) continue;
++                            fprintf(fp,"%-5d  %-36s  %-14s  %-12s  %-18s  %-18s  %-18s\n",
++                                    i, nd->name[0]?nd->name:"(unnamed)", ggml_op_name(nd->op),
++                                    bknd_name(nd), buft_name(nd),
++                                    nd->src[0]?buft_name(nd->src[0]):"-",
++                                    nd->src[1]?buft_name(nd->src[1]):"-");
++                        }
++                        fclose(fp);
++                        LLAMA_LOG_INFO("[BACKFLOW] %s_schedule.txt written\n", variant);
++                    }
++                }
++
++                // ---- get_rows_trace.txt ----
++                if (bf_getrows) {
++                    char path[512];
++                    snprintf(path,sizeof(path),"%s/get_rows_trace.txt",out_dir);
++                    FILE * fp = fopen(path, is_prefill ? "w" : "a");
++                    if (fp) {
++                        fprintf(fp,"=== GET_ROWS trace  variant=%s  n_nodes=%d ===\n",variant,n_nodes);
++                        for (int i=0;i<n_nodes;i++) {
++                            struct ggml_tensor * nd = ggml_graph_node(gf,i);
++                            if (!nd || nd->op != GGML_OP_GET_ROWS) continue;
++                            char ns[64],s0s[64],s1s[64];
++                            shape_s(nd,ns,sizeof(ns));
++                            shape_s(nd->src[0],s0s,sizeof(s0s));
++                            shape_s(nd->src[1],s1s,sizeof(s1s));
++                            fprintf(fp,"\n[GET_ROWS idx=%d]\n",i);
++                            fprintf(fp,"  output:  name=%-36s  type=%-8s  shape=%-24s  be=%-12s  buft=%s\n",
++                                    nd->name[0]?nd->name:"(unnamed)", ggml_type_name(nd->type), ns,
++                                    bknd_name(nd), buft_name(nd));
++                            if (nd->src[0]) {
++                                bool is_embd = strstr(nd->src[0]->name,"token_embd") != nullptr;
++                                fprintf(fp,"  src0:    name=%-36s  type=%-8s  shape=%-24s  be=%-12s  buft=%-18s  %s\n",
++                                        nd->src[0]->name[0]?nd->src[0]->name:"(unnamed)",
++                                        ggml_type_name(nd->src[0]->type), s0s,
++                                        bknd_name(nd->src[0]), buft_name(nd->src[0]),
++                                        is_embd ? "<-- token_embd.weight" : "");
++                            }
++                            if (nd->src[1]) {
++                                fprintf(fp,"  src1:    name=%-36s  type=%-8s  shape=%-24s  be=%-12s  buft=%s  (token ids)\n",
++                                        nd->src[1]->name[0]?nd->src[1]->name:"(unnamed)",
++                                        ggml_type_name(nd->src[1]->type), s1s,
++                                        bknd_name(nd->src[1]), buft_name(nd->src[1]));
++                            }
++                            // find immediate consumer (next node that reads this tensor)
++                            for (int j=i+1;j<n_nodes;j++) {
++                                struct ggml_tensor * cn = ggml_graph_node(gf,j);
++                                if (!cn) continue;
++                                bool is_consumer = false;
++                                struct ggml_tensor * cur = cn->src[0];
++                                while (cur) { if (cur==nd){is_consumer=true;break;} cur=cur->view_src; }
++                                if (!is_consumer) {
++                                    cur = cn->src[1];
++                                    while (cur) { if (cur==nd){is_consumer=true;break;} cur=cur->view_src; }
++                                }
++                                if (is_consumer) {
++                                    char cns[64]; shape_s(cn,cns,sizeof(cns));
++                                    const char * nd_be  = bknd_name(nd);
++                                    const char * con_be = bknd_name(cn);
++                                    bool cross = strcmp(nd_be,con_be)!=0 && strcmp(nd_be,"?")!=0 && strcmp(con_be,"?")!=0;
++                                    fprintf(fp,"  consumer[j=%d]: name=%-36s  op=%-14s  be=%-12s  buft=%-18s  %s\n",
++                                            j, cn->name[0]?cn->name:"(unnamed)", ggml_op_name(cn->op),
++                                            con_be, buft_name(cn),
++                                            cross ? "<<CROSS-BACKEND: CPY expected>>" : "");
++                                    if (cross) {
++                                        fprintf(fp,"  CROSS-BACKEND: GET_ROWS output be=%s  consumer be=%s  -> scheduler inserts CPY node\n",
++                                                nd_be, con_be);
++                                    }
++                                    break;
++                                }
++                            }
++                        }
++                        fprintf(fp,"\n");
++                        fclose(fp);
++                        LLAMA_LOG_INFO("[BACKFLOW] get_rows_trace.txt updated  variant=%s\n", variant);
++                    }
++                }
++
++                // ---- backend_copy_trace.txt ----
++                if (bf_copy) {
++                    char path[512];
++                    snprintf(path,sizeof(path),"%s/backend_copy_trace.txt",out_dir);
++                    FILE * fp = fopen(path, is_prefill ? "w" : "a");
++                    if (fp) {
++                        fprintf(fp,"=== backend copy trace  variant=%s  n_nodes=%d ===\n",variant,n_nodes);
++                        fprintf(fp,"    n_splits=%d  n_copies=%d\n",
++                                ggml_backend_sched_get_n_splits(sched.get()),
++                                ggml_backend_sched_get_n_copies(sched.get()));
++
++                        // CPY/CONT ops = scheduler-inserted boundary copies
++                        int cpy_count = 0;
++                        for (int i=0;i<n_nodes;i++) {
++                            struct ggml_tensor * nd = ggml_graph_node(gf,i);
++                            if (!nd) continue;
++                            if (nd->op == GGML_OP_CPY || nd->op == GGML_OP_CONT) {
++                                char ds[64],s0s[64];
++                                shape_s(nd,ds,sizeof(ds));
++                                shape_s(nd->src[0],s0s,sizeof(s0s));
++                                const char * src_be  = nd->src[0] ? bknd_name(nd->src[0]) : "?";
++                                const char * dst_be  = bknd_name(nd);
++                                const char * src_buf = nd->src[0] ? buft_name(nd->src[0]) : "?";
++                                const char * dst_buf = buft_name(nd);
++                                int64_t bytes = ggml_nbytes(nd);
++                                const char * direction = strcmp(src_be,dst_be)==0 ? "same-backend"
++                                    : (strstr(dst_be,"HTP")&&strstr(src_be,"CPU")) ? "CPU->HTP"
++                                    : (strstr(src_be,"HTP")&&strstr(dst_be,"CPU")) ? "HTP->CPU"
++                                    : "cross-backend";
++                                fprintf(fp,"  [CPY idx=%d] %-32s  type=%-8s  shape=%s  bytes=%-10lld  from=%s(%s)  to=%s(%s)  direction=%s\n",
++                                        i, nd->name[0]?nd->name:"(unnamed)",
++                                        ggml_type_name(nd->type), ds, (long long)bytes,
++                                        src_be, src_buf, dst_be, dst_buf, direction);
++                                LLAMA_LOG_INFO("[BACKFLOW][COPY] idx=%-4d %-28s bytes=%-8lld  %s(%s) -> %s(%s)\n",
++                                        i, nd->name[0]?nd->name:"(unnamed)",
++                                        (long long)bytes, src_be, src_buf, dst_be, dst_buf);
++                                cpy_count++;
++                            }
++                        }
++                        // Also log inferred boundary crossings for non-CPY nodes
++                        fprintf(fp,"\n--- inferred cross-backend inputs (non-CPY) ---\n");
++                        for (int i=0;i<n_nodes;i++) {
++                            struct ggml_tensor * nd = ggml_graph_node(gf,i);
++                            if (!nd || nd->op==GGML_OP_CPY || nd->op==GGML_OP_CONT) continue;
++                            const char * nd_be = bknd_name(nd);
++                            for (int s=0;s<2;s++) {
++                                struct ggml_tensor * src = nd->src[s];
++                                if (!src) continue;
++                                const char * src_be = bknd_name(src);
++                                if (strcmp(nd_be,src_be)!=0 && strcmp(src_be,"?")!=0 && strcmp(nd_be,"?")!=0) {
++                                    char ss[64]; shape_s(src,ss,sizeof(ss));
++                                    int64_t bytes = ggml_nbytes(src);
++                                    fprintf(fp,"  [INFER idx=%d src%d] %-32s op=%-12s  src_name=%-32s  %s->%s  bytes=%lld\n",
++                                            i, s, nd->name[0]?nd->name:"(unnamed)", ggml_op_name(nd->op),
++                                            src->name[0]?src->name:"(unnamed)", src_be, nd_be, (long long)bytes);
++                                }
++                            }
++                        }
++                        fprintf(fp,"\nTotal CPY/CONT nodes: %d\n\n",cpy_count);
++                        fclose(fp);
++                        LLAMA_LOG_INFO("[BACKFLOW] backend_copy_trace.txt updated  variant=%s  cpy_nodes=%d\n", variant, cpy_count);
++                    }
++                }
++            } // do_dump
++        } // any enabled
++    } // [BACKFLOW]
++    // ---- end [BACKFLOW] --------------------------------------------------------------
++
++    // ---- [BACKFLOW-TIMING] timing wrap for decode_timing.csv -------------------------
++    static FILE * bf_timing_fp = nullptr;
++    static int    bf_timing_step = 0;
++    static int    bf_timing_en   = -1;
++    if (bf_timing_en < 0) {
++        const char * v = getenv("DUMP_DECODE_BACKEND_FLOW");
++        bf_timing_en = (v && atoi(v) > 0) ? 1 : 0;
++        if (bf_timing_en) {
++            mkdir("experiments/backend_flow", 0755);
++            bf_timing_fp = fopen("experiments/backend_flow/decode_timing.csv", "w");
++            if (bf_timing_fp) {
++                fprintf(bf_timing_fp, "step,is_prefill,n_tokens_seq1,n_nodes,n_splits,n_copies,graph_compute_us\n");
++                fflush(bf_timing_fp);
++            }
++        }
++    }
++
++    const int64_t t_bf_start = (bf_timing_en && bf_timing_fp) ? ggml_time_us() : 0;
++    // ---- end [BACKFLOW-TIMING] -------------------------------------------------------
++
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+     }
+ 
++    // ---- [BACKFLOW-TIMING] post-compute record --------------------------------------
++    if (bf_timing_en && bf_timing_fp && t_bf_start > 0) {
++        int64_t t_bf_end = ggml_time_us();
++        // infer seq len from first GET_ROWS src1
++        int seq_len = batched ? 2 : 1;
++        int n_nd = ggml_graph_n_nodes(gf);
++        for (int i=0;i<n_nd;i++) {
++            struct ggml_tensor * nd = ggml_graph_node(gf,i);
++            if (nd && nd->op==GGML_OP_GET_ROWS && nd->src[1]) {
++                seq_len = (int)nd->src[1]->ne[0]; break;
++            }
++        }
++        fprintf(bf_timing_fp, "%d,%d,%d,%d,%d,%d,%lld\n",
++                bf_timing_step++, batched?1:0, seq_len, n_nd,
++                ggml_backend_sched_get_n_splits(sched.get()),
++                ggml_backend_sched_get_n_copies(sched.get()),
++                (long long)(t_bf_end - t_bf_start));
++        fflush(bf_timing_fp);
++    }
++    // ---- end [BACKFLOW-TIMING] -------------------------------------------------------
++
+     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
+ 
+     return status;
